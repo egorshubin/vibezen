@@ -938,11 +938,19 @@ impl GitState {
                         if tool_btn(ui, pal, "«", "Hide panel", true) {
                             actions.push(GitUiAction::HidePanel);
                         }
-                        if !self.status.branch.is_empty() {
-                            ui.label(RichText::new(format!("⎇ {}", self.status.branch)).small().color(pal.text_weak));
-                        }
                     });
                 });
+                // the branch gets its own line under the buttons: long names no longer
+                // run into the toolbar icons
+                if !self.status.branch.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        let text = format!("⎇ {}", self.status.branch);
+                        ui.add(egui::Label::new(RichText::new(&text).small().color(pal.text_weak)).truncate())
+                            .on_hover_text(text);
+                    });
+                }
             });
 
         // ---------------- commit message(s) + buttons (resizable from the top edge)
