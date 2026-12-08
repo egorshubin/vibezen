@@ -47,6 +47,8 @@ pub struct Project {
     last_session: Option<String>,
     /// unix secs of the last action in this project
     last_active: u64,
+    /// per-project notifications (🔔 in the sidebar row), off by default
+    notify: bool,
 }
 
 fn memo_key(p: &Path) -> String {
@@ -74,6 +76,7 @@ impl Project {
             attention: Attention::None,
             last_session: memo.last_session.clone(),
             last_active: if memo.last_active > 0 { memo.last_active } else { util::unix_now() },
+            notify: memo.notify,
             root,
         };
         // conversation tabs come back as bare session ids: the transcript is read when a tab is
@@ -138,6 +141,7 @@ impl Project {
             active_chat: self.chat().session_id.clone().or(self.chat().resume_id.clone()),
             last_session:self.chat().session_id.clone().or(self.last_session.clone()),
             last_active: self.last_active,
+            notify: self.notify,
         }
     }
 
@@ -292,6 +296,8 @@ enum Action {
     AddProjectDialog,
     OpenProject(PathBuf),
     CloseProject(usize),
+    /// flip a project's notifications on/off (persisted)
+    ToggleNotify(usize),
     CloseTab(usize),
     CloseOthers(usize),
     /// Claude Code conversation tabs of the active project
@@ -646,7 +652,7 @@ impl IdeApp {
         if !self.settings.notify {
             return;
         }
-        let Some(root) = self.projects.get(project_idx).map(|p| p.root.clone()) else { return };
+        let Some(root) = self.projects.get(project_idx).filter(|p| p.notify).map(|p| p.root.clone()) else { return };
         // in-app card: always, so it's seen even while working in the IDE
         self.toasts.retain(|t| t.root != root);
         self.toasts.push(InAppToast { title: title.to_owned(), body: body.to_owned(), root: root.clone(), color, at: std::time::Instant::now() });
@@ -928,14 +934,21 @@ impl IdeApp {
                     active: i == self.active,
                     badge: if approvals > 0 { Some("!") } else { None },
                     unload: true,
+                    notify: Some(p.notify),
                 };
                 match project_row(ui, pal, collapsed, row, ("open", i)) {
                     RowClick::Main => acts.push(Action::Switch(i)),
                     RowClick::Files => acts.push(Action::SwitchView(i, View::Files)),
                     RowClick::Git => acts.push(Action::SwitchView(i, View::Git)),
                     RowClick::Unload => acts.push(Action::CloseProject(i)),
+                    RowClick::Notify => acts.push(Action::ToggleNotify(i)),
                     RowClick::Menu(resp) => {
                         resp.context_menu(|ui| {
+                            let bell = if p.notify { "🔕  Mute notifications" } else { "🔔  Turn on notifications" };
+                            if ui.button(bell).clicked() {
+                                acts.push(Action::ToggleNotify(i));
+                                ui.close();
+                            }
                             if ui.button("🗀  Project files").clicked() {
                                 acts.push(Action::SwitchView(i, View::Files));
                                 ui.close();
@@ -992,11 +1005,12 @@ impl IdeApp {
                         active: false,
                         badge: None,
                         unload: false,
+                        notify: None,
                     };
                     match project_row(ui, pal, collapsed, row, ("recent", k)) {
                         RowClick::Main | RowClick::Files => acts.push(Action::OpenProjectView(path.clone(), View::Files)),
                         RowClick::Git => acts.push(Action::OpenProjectView(path.clone(), View::Git)),
-                        RowClick::Unload => {}
+                        RowClick::Unload | RowClick::Notify => {}
                         RowClick::Menu(resp) => {
                             resp.context_menu(|ui| {
                                 if ui.button("🗀  Open — project files").clicked() {
@@ -1993,7 +2007,8 @@ Files changed on disk meanwhile (e.g. by an agent) are not overwritten.",
                     ui.end_row();
                     ui.label("Notifications");
                     ui.vertical(|ui| {
-                        ui.checkbox(&mut self.settings.notify, "Notify when Claude finishes / needs approval");
+                        ui.checkbox(&mut self.settings.notify, "Notify when Claude finishes / needs approval")
+                            .on_hover_text("Master switch. Each project is turned on separately with 🔔 in the sidebar (off by default).");
                         ui.checkbox(&mut self.settings.notify_only_unfocused, "Only when I'm not looking at that project");
                         ui.checkbox(&mut self.settings.notify_sound, "Play sound");
                         if ui.button("Send test notification").clicked() {
@@ -2222,6 +2237,16 @@ Files changed on disk meanwhile (e.g. by an agent) are not overwritten.",
                     }
                 }
                 Action::CloseProject(i) => self.close_project(i, false),
+                Action::ToggleNotify(i) => {
+                    if let Some(p) = self.projects.get_mut(i) {
+                        p.notify = !p.notify;
+                        if !p.notify {
+                            let root = p.root.clone();
+                            self.toasts.retain(|t| t.root != root);
+                        }
+                        self.persist();
+                    }
+                }
                 Action::CloseTab(i) => self.close_tab(i, false),
                 Action::ShowChat(i) => {
                     if let Some(p) = self.proj() {
@@ -2302,6 +2327,8 @@ struct ProjectRow<'a> {
     badge: Option<&'static str>,
     /// show the ⏏ "unload from memory" quick button
     unload: bool,
+    /// notification toggle: `Some(on)` shows the 🔔/🔕 button (🔔 stays visible while on)
+    notify: Option<bool>,
 }
 
 enum RowClick {
@@ -2309,6 +2336,7 @@ enum RowClick {
     Files,
     Git,
     Unload,
+    Notify,
     Menu(egui::Response),
 }
 
@@ -2383,8 +2411,21 @@ fn project_row(ui: &mut Ui, pal: &Palette, collapsed: bool, row: ProjectRow, sal
         if row.unload {
             buttons.push(("⏏", "Unload from memory: stop the agent, close tabs, move to Recent", RowClick::Unload));
         }
-        let nb = buttons.len() as f32;
-        let text_right = if hovered { rect.max.x - nb * (btn + 2.0) - 10.0 } else { rect.max.x - 6.0 };
+        let notify_on = row.notify == Some(true);
+        if let Some(on) = row.notify {
+            buttons.push(if on {
+                ("🔔", "Notifications on — click to mute this project", RowClick::Notify)
+            } else {
+                ("🔕", "Notifications off — click to be notified when this project's agent finishes or needs you", RowClick::Notify)
+            });
+        }
+        // the bell is the rightmost button, so the "on" indicator doesn't move when hovering
+        let slot = |k_from_right: usize| -> egui::Rect {
+            let cx = rect.max.x - 8.0 - btn / 2.0 - k_from_right as f32 * (btn + 2.0);
+            egui::Rect::from_center_size(pos2(cx, rect.center().y), vec2(btn, btn))
+        };
+        let shown = if hovered { buttons.len() } else if notify_on { 1 } else { 0 };
+        let text_right = if shown > 0 { rect.max.x - shown as f32 * (btn + 2.0) - 10.0 } else { rect.max.x - 6.0 };
         let clip = egui::Rect::from_min_max(pos2(x, rect.min.y), pos2(text_right, rect.max.y));
         let pc = painter.with_clip_rect(clip);
         let name_col = if row.lit { pal.text } else { pal.text_weak };
@@ -2394,15 +2435,21 @@ fn project_row(ui: &mut Ui, pal: &Palette, collapsed: bool, row: ProjectRow, sal
         if hovered {
             let last = buttons.len() - 1;
             for (k, (glyph, tip, click)) in buttons.into_iter().enumerate() {
-                let cx = rect.max.x - 8.0 - btn / 2.0 - (last - k) as f32 * (btn + 2.0);
-                let r = egui::Rect::from_center_size(pos2(cx, rect.center().y), vec2(btn, btn));
+                let r = slot(last - k);
                 let br = ui.interact(r, Id::new(("sb_btn", salt.0, salt.1, k)), Sense::click());
                 painter.rect_filled(r, 5.0, if br.hovered() { pal.button_bg } else { pal.hover });
-                painter.text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), pal.text);
+                let col = match click {
+                    RowClick::Notify if notify_on => pal.accent,
+                    RowClick::Notify => pal.text_weak,
+                    _ => pal.text,
+                };
+                painter.text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), col);
                 if br.on_hover_text(tip).clicked() {
                     sub = Some(click);
                 }
             }
+        } else if notify_on {
+            painter.text(slot(0).center(), Align2::CENTER_CENTER, "🔔", FontId::proportional(12.0), pal.accent.gamma_multiply(0.85));
         }
     }
     if let Some(s) = sub {
@@ -2438,11 +2485,11 @@ impl eframe::App for IdeApp {
                         let t = if is_error { format!("✖ {} — Claude stopped", p.name) } else { format!("✔ {} — Claude finished", p.name) };
                         notes.push((t, util::truncate(&summary, 180), i, if is_error { FOLDER_ALERT } else { FOLDER_DONE }));
                         touched = true;
-                        attention = true;
+                        attention |= p.notify;
                     }
                     Signal::NeedsApproval { tool } => {
                         notes.push((format!("⚠ {} — Claude needs you", p.name), format!("Allow {tool}?"), i, FOLDER_ALERT));
-                        attention = true;
+                        attention |= p.notify;
                     }
                     Signal::FilesTouched => touched = true,
                 }

@@ -16,6 +16,8 @@ pub struct ProjectMemo {
     pub last_session: Option<String>,
     /// unix seconds of the project's last action (agent task, save, commit…); orders RECENT
     pub last_active: u64,
+    /// notify when this project's agent finishes / needs approval (off by default)
+    pub notify: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

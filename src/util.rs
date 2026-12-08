@@ -349,6 +349,31 @@ pub fn tall_file_dialog() {
 #[cfg(not(windows))]
 pub fn tall_file_dialog() {}
 
+/// Open Windows voice typing (the Win+H panel) for the focused text box: speech in the
+/// Windows display language (Russian included), punctuation added automatically. The
+/// keystroke goes out shortly after, once egui has focused the box and enabled IME for
+/// it - the panel types into whatever text field has focus when it opens.
+#[cfg(windows)]
+pub fn start_voice_typing() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 },
+            },
+        };
+        let seq = [key(VK_LWIN, false), key(VK_H, false), key(VK_H, true), key(VK_LWIN, true)];
+        unsafe {
+            SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn start_voice_typing() {}
+
 /// Write the app icon as a multi-size .ico file. `vibezen.ico` in the repo comes from here
 /// (`vibezen.exe --write-icon vibezen.ico`); build.rs embeds it into the exe, which is
 /// where the taskbar, pinned shortcuts and Explorer take the icon from.

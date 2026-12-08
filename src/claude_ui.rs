@@ -63,6 +63,31 @@ fn chip(ui: &mut Ui, pal: &Palette, text: &str, tip: &str) -> egui::Response {
     resp.on_hover_text(tip)
 }
 
+/// Footer chip with a painted microphone (the emoji font's 🎤 reads as a pencil at this size).
+fn mic_chip(ui: &mut Ui, pal: &Palette, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    let col = if resp.hovered() { pal.text } else { pal.text_weak };
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 11.0, pal.hover);
+    }
+    let c = rect.center();
+    let stroke = Stroke::new(1.3, col);
+    // capsule
+    p.rect_filled(egui::Rect::from_center_size(c - vec2(0.0, 2.5), vec2(5.0, 9.0)), 2.5, col);
+    // holder arc below the capsule, stem and base
+    let arc: Vec<egui::Pos2> = (0..=12)
+        .map(|i| {
+            let a = std::f32::consts::PI * i as f32 / 12.0;
+            c + vec2(-4.5 * a.cos(), -0.5 + 4.5 * a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(arc, stroke));
+    p.line_segment([c + vec2(0.0, 4.0), c + vec2(0.0, 6.5)], stroke);
+    p.line_segment([c + vec2(-2.5, 6.5), c + vec2(2.5, 6.5)], stroke);
+    resp.on_hover_text(tip)
+}
+
 /// An attached document: icon and name in a rounded frame.
 fn file_chip(ui: &mut Ui, pal: &Palette, name: &str, removable: bool) -> egui::Response {
     let font = FontId::proportional(12.0);
@@ -596,7 +621,13 @@ pub fn show(
                                 chat.focus_input = true;
                             }
                         }
-                        if chip(ui, pal, "📎", "Attach images, PDF, Word, Excel or text files (or paste images with Ctrl+V)").clicked() {
+                        if mic_chip(ui, pal, "Dictate (Win+H): Windows voice typing into this box").clicked() {
+                            // the click took focus away from the box: give it back before the panel opens
+                            ui.memory_mut(|m| m.request_focus(input_id));
+                            ui.ctx().request_repaint();
+                            crate::util::start_voice_typing();
+                        }
+                        if chip(ui, pal, "📎","Attach images, PDF, Word, Excel or text files (or paste images with Ctrl+V)").clicked() {
                             crate::util::tall_file_dialog();
                             let all: Vec<&str> = crate::attach::IMAGE_EXTS.iter().chain(crate::attach::DOC_EXTS).copied().collect();
                             if let Some(files) = rfd::FileDialog::new()
@@ -726,7 +757,7 @@ pub fn show(
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(
-                                "Each project has its own Claude agent running in parallel.\nYou get a notification when a task is done or needs you.\n🕘 opens past conversations.",
+                                "Each project has its own Claude agent running in parallel.\nTurn on 🔔 next to the project in the sidebar to get notified when a task is done or needs you.\n🕘 opens past conversations.",
                             )
                             .small()
                             .color(pal.text_weak),
