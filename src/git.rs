@@ -151,6 +151,9 @@ pub struct GitState {
     pub busy: Vec<String>,
     pub last_error: Option<String>,
     pub last_info: Option<String>,
+    /// banner at the top of the Commit window after a push: (text, is_error, shown at).
+    /// Success fades out by itself, an error stays until closed.
+    pub notice: Option<(String, bool, std::time::Instant)>,
     pub selected_commit: Option<String>,
     pub details: Option<(String, String, Vec<(String, String)>)>,
     /// commit messages being written by Claude
@@ -411,6 +414,7 @@ impl GitState {
             busy: vec![],
             last_error: None,
             last_info: None,
+            notice: None,
             selected_commit: None,
             details: None,
             generating_msg: 0,
@@ -508,6 +512,9 @@ impl GitState {
     /// Like `op`, each step running in the given repository folder ("" = root).
     pub fn op_in(&mut self, label: &str, steps: Vec<(String, Vec<String>)>) {
         self.busy.push(label.to_owned());
+        if label.ends_with("ushing") {
+            self.notice = None;
+        }
         let label = label.to_owned();
         self.spawn(move |root| {
             let mut out = String::new();
@@ -923,6 +930,15 @@ impl GitState {
                 GitMsg::Branches(m) => self.branches = m,
                 GitMsg::Op { label, result } => {
                     self.busy.retain(|b| b != &label);
+                    let pushing = label.ends_with("ushing");
+                    if pushing {
+                        let now = std::time::Instant::now();
+                        self.notice = Some(match &result {
+                            Ok(_) if label.starts_with("Committing") => ("Committed and pushed successfully".into(), false, now),
+                            Ok(_) => ("Pushed successfully".into(), false, now),
+                            Err(e) => (format!("{label} failed: {e}"), true, now),
+                        });
+                    }
                     match result {
                         Ok(out) => {
                             self.last_error = None;
@@ -935,9 +951,11 @@ impl GitState {
                                 self.amend = false;
                             }
                         }
-                        Err(e) => {
+                        // a failed push is shown in the banner instead
+                        Err(e) if !pushing => {
                             self.last_error = Some(format!("{label} failed: {e}"));
                         }
+                        Err(_) => {}
                     }
                     self.commit_msg_pending_clear.clear();
                     tree_changed = true;
@@ -1055,6 +1073,57 @@ impl GitState {
                     });
                 }
             });
+
+        // ---------------- push result banner (success fades out after a few seconds)
+        const NOTICE_SECS: f32 = 5.0;
+        const NOTICE_FADE: f32 = 0.6;
+        if let Some((text, is_err, at)) = self.notice.clone() {
+            let age = at.elapsed().as_secs_f32();
+            if !is_err && age >= NOTICE_SECS {
+                self.notice = None;
+            } else {
+                let alpha = if is_err { 1.0 } else { ((NOTICE_SECS - age) / NOTICE_FADE).clamp(0.0, 1.0) };
+                if !is_err {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(if age > NOTICE_SECS - NOTICE_FADE { 16 } else { 250 }));
+                }
+                let mut close = false;
+                egui::Panel::top(("commit_notice", self.root.clone()))
+                    .frame(Frame::NONE.inner_margin(Margin { left: 6, right: 6, top: 6, bottom: 2 }))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        let col = if is_err { pal.error } else { pal.success };
+                        let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_owned();
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                        p.rect(
+                            rect,
+                            5.0,
+                            col.gamma_multiply(0.14 * alpha),
+                            Stroke::new(1.0, col.gamma_multiply(0.45 * alpha)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let fg = |c: Color32| c.gamma_multiply(alpha);
+                        crate::theme::paint_glyph(&p, pos2(rect.min.x + 14.0, rect.center().y), if is_err { "✖" } else { "✔" }, FontId::proportional(13.0), fg(col));
+                        let xb = egui::Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), vec2(20.0, 20.0));
+                        let x_hover = resp.hover_pos().is_some_and(|q| xb.contains(q));
+                        if x_hover {
+                            p.rect_filled(xb, 4.0, pal.hover);
+                        }
+                        crate::theme::paint_glyph(&p, xb.center(), "✕", FontId::proportional(12.0), fg(if x_hover { pal.text } else { pal.text_weak }));
+                        let tx = rect.min.x + 28.0;
+                        let g = p.layout_no_wrap(first, FontId::proportional(13.0), fg(pal.text));
+                        let clip = egui::Rect::from_min_max(pos2(tx, rect.min.y), pos2(xb.min.x - 4.0, rect.max.y));
+                        p.with_clip_rect(p.clip_rect().intersect(clip)).galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, fg(pal.text));
+                        let resp = if is_err { resp.on_hover_text(format!("{text}\n\n(click to dismiss)")) } else { resp.on_hover_text("click to dismiss") };
+                        if resp.clicked() {
+                            close = true;
+                        }
+                    });
+                if close {
+                    self.notice = None;
+                }
+            }
+        }
 
         // ---------------- commit message(s) + buttons (resizable from the top edge)
         // One message box per repository with changes. Fixed height (no auto-fit to
@@ -1214,12 +1283,20 @@ impl GitState {
                 .sum();
             // up to ~7 commits visible, the rest scrolls
             let list_h = content_h.min(head_h * outgoing.len() as f32 + row_h * 7.0);
+            // + margins (5 + 4) + 1 for the separator line egui reserves above them
             egui::Panel::bottom(("commit_outgoing", self.root.clone()))
                 .resizable(false)
-                .exact_size(list_h + 7.0)
-                .frame(Frame::NONE.inner_margin(Margin { left: 2, right: 2, top: 3, bottom: 4 }))
+                .exact_size(list_h + 10.0)
+                .frame(Frame::NONE.inner_margin(Margin { left: 2, right: 2, top: 5, bottom: 4 }))
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt(("outgoing", self.root.clone())).auto_shrink([false, false]).show(ui, |ui| {
+                    // min_scrolled_height defaults to 64: a single commit is shorter, the scroll
+                    // area then overflowed the panel and egui moved the panel's rect (and its
+                    // separator line) down across the header
+                    egui::ScrollArea::vertical()
+                        .id_salt(("outgoing", self.root.clone()))
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(0.0)
+                        .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for r in &outgoing {
                             let key = format!("out:{}", r.dir);
@@ -1232,7 +1309,7 @@ impl GitState {
                             }
                             let p = p.with_clip_rect(p.clip_rect().intersect(egui::Rect::from_min_max(rect.min, pos2(btn.min.x - 2.0, rect.max.y))));
                             let x = rect.min.x + 4.0;
-                            p.text(pos2(x + 5.0, rect.center().y), Align2::CENTER_CENTER, if open { "⌄" } else { "›" }, FontId::proportional(13.0), pal.text_weak);
+                            crate::theme::paint_glyph(&p, pos2(x + 5.0, rect.center().y), if open { "⌄" } else { "›" }, FontId::proportional(13.0), pal.text_weak);
                             let title = if multi { self.repo_title(&r.dir) } else { "Unpushed".into() };
                             let g = p.layout_no_wrap(title, FontId::proportional(13.0), pal.text);
                             let gw = g.size().x;
