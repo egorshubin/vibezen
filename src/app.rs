@@ -254,7 +254,8 @@ enum PromptKind {
     NewFolder(PathBuf),
     Rename(PathBuf),
     GotoLine,
-    NewBranch,
+    /// in this repository ("" = the root one)
+    NewBranch(String),
 }
 
 struct Prompt {
@@ -1063,33 +1064,10 @@ impl IdeApp {
             let Some(p) = self.projects.get_mut(self.active) else { return };
             if p.git.status.is_repo {
                 let b = p.git.status.branch.clone();
-                ui.menu_button(format!("⎇ {b} ▾"), |ui| {
-                    if ui.button("+ New Branch…").clicked() {
-                        acts.push(Action::Prompt(PromptKind::NewBranch));
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("Local").small().color(pal.text_weak));
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        for lb in p.git.local_branches.clone() {
-                            let cur = lb == b;
-                            if ui.selectable_label(cur, &lb).clicked() && !cur {
-                                p.git.checkout(&lb, false);
-                                ui.close();
-                            }
-                        }
-                        if !p.git.remote_branches.is_empty() {
-                            ui.separator();
-                            ui.label(RichText::new("Remote").small().color(pal.text_weak));
-                            for rb in p.git.remote_branches.clone() {
-                                if ui.button(&rb).clicked() {
-                                    p.git.checkout(&rb, true);
-                                    ui.close();
-                                }
-                            }
-                        }
-                    });
-                });
+                let r = ui.menu_button(format!("⎇ {b} ▾"), |ui| p.git.branch_menu(ui, &pal, ""));
+                if r.inner == Some(true) {
+                    acts.push(Action::Prompt(PromptKind::NewBranch(String::new())));
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
@@ -1818,7 +1796,7 @@ impl IdeApp {
                 PromptKind::NewFolder(d) => format!("New Folder{}", into(d)),
                 PromptKind::Rename(_) => "Rename".into(),
                 PromptKind::GotoLine => "Go to Line[:Column]".into(),
-                PromptKind::NewBranch => "New Branch".into(),
+                PromptKind::NewBranch(repo) => if repo.is_empty() { "New Branch".into() } else { format!("New Branch in {repo}") },
             };
             let mut done = None;
             let resp = egui::Modal::new(Id::new("prompt")).show(ctx, |ui| {
@@ -2110,9 +2088,9 @@ Files changed on disk meanwhile (e.g. by an agent) are not overwritten.",
                     }
                 }
             }
-            PromptKind::NewBranch => {
+            PromptKind::NewBranch(repo) => {
                 if let Some(p) = self.proj() {
-                    p.git.new_branch(&v);
+                    p.git.new_branch(&repo, &v);
                 }
             }
         }
@@ -2747,6 +2725,7 @@ impl eframe::App for IdeApp {
                                         GitUiAction::OpenDiff { title, key, text } => Action::OpenDiff { title, key, text },
                                         GitUiAction::OpenFile(f) => Action::OpenFile(f, None),
                                         GitUiAction::ConfirmRollback(f) => Action::Confirm(Confirm::Rollback(f)),
+                                        GitUiAction::NewBranch(repo) => Action::Prompt(PromptKind::NewBranch(repo)),
                                         GitUiAction::HidePanel => {
                                             self.left = None;
                                             continue;

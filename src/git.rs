@@ -115,7 +115,8 @@ pub struct LogRow {
 pub enum GitMsg {
     Status(StatusData),
     Log(Vec<LogRow>),
-    Branches(Vec<String>, Vec<String>),
+    /// per repository ("" = root): local branches, remote branches
+    Branches(HashMap<String, (Vec<String>, Vec<String>)>),
     Op { label: String, result: Result<String, String> },
     Diff { title: String, key: String, text: String },
     Details { hash: String, text: String, files: Vec<(String, String)> },
@@ -127,6 +128,8 @@ pub enum GitUiAction {
     OpenFile(PathBuf),
     ConfirmRollback(Vec<GitFile>),
     HidePanel,
+    /// ask for a new branch name in this repository ("" = root)
+    NewBranch(String),
 }
 
 pub struct GitState {
@@ -136,8 +139,12 @@ pub struct GitState {
     pub status_map: HashMap<String, StatusKind>,
     pub dirty_dirs: HashSet<String>,
     pub log: Vec<LogRow>,
-    pub local_branches: Vec<String>,
-    pub remote_branches: Vec<String>,
+    /// per repository ("" = root): local branches, remote branches
+    pub branches: HashMap<String, (Vec<String>, Vec<String>)>,
+    /// filter text of the open branch menu
+    branch_filter: String,
+    /// frame the branch menu was last shown in (to notice it being opened)
+    branch_menu_frame: u64,
     /// commit message per repository ("" = the root one)
     pub commit_msgs: HashMap<String, String>,
     pub amend: bool,
@@ -396,8 +403,9 @@ impl GitState {
             status_map: HashMap::new(),
             dirty_dirs: HashSet::new(),
             log: vec![],
-            local_branches: vec![],
-            remote_branches: vec![],
+            branches: HashMap::new(),
+            branch_filter: String::new(),
+            branch_menu_frame: 0,
             commit_msgs: HashMap::new(),
             amend: false,
             busy: vec![],
@@ -464,16 +472,25 @@ impl GitState {
 
     pub fn refresh_branches(&mut self) {
         self.spawn(|root| {
-            let local = run_git(root, &["branch", "--format=%(refname:short)"]).unwrap_or_default();
-            let remote = run_git(root, &["branch", "-r", "--format=%(refname:short)"]).unwrap_or_default();
-            GitMsg::Branches(
-                local.lines().map(|s| s.to_owned()).filter(|s| !s.is_empty()).collect(),
-                remote
-                    .lines()
-                    .map(|s| s.to_owned())
-                    .filter(|s| !s.is_empty() && !s.ends_with("/HEAD") && s.contains('/'))
-                    .collect(),
-            )
+            let list = |dir: &Path| {
+                let local = run_git(dir, &["branch", "--format=%(refname:short)"]).ok()?;
+                let remote = run_git(dir, &["branch", "-r", "--format=%(refname:short)"]).unwrap_or_default();
+                Some((
+                    local.lines().map(|s| s.to_owned()).filter(|s| !s.is_empty()).collect(),
+                    remote
+                        .lines()
+                        .map(|s| s.to_owned())
+                        .filter(|s| !s.is_empty() && !s.ends_with("/HEAD") && s.contains('/'))
+                        .collect(),
+                ))
+            };
+            let mut m = HashMap::new();
+            for dir in std::iter::once(String::new()).chain(nested_repos(root)) {
+                if let Some(b) = list(&repo_dir(root, &dir)) {
+                    m.insert(dir, b);
+                }
+            }
+            GitMsg::Branches(m)
         });
     }
 
@@ -527,16 +544,91 @@ impl GitState {
         };
         self.op("Pushing", vec![args]);
     }
-    pub fn checkout(&mut self, branch: &str, remote: bool) {
+    /// Switch `repo` ("" = root) to a branch. A remote one ("origin/x") checks out a local
+    /// "x" (git creates it tracking the remote when it doesn't exist yet).
+    pub fn checkout(&mut self, repo: &str, branch: &str, remote: bool) {
         let name = if remote {
             branch.split_once('/').map(|(_, b)| b).unwrap_or(branch)
         } else {
             branch
         };
-        self.op(&format!("Checking out {name}"), vec![vec!["checkout".into(), name.into()]]);
+        let label = if repo.is_empty() { format!("Checking out {name}") } else { format!("Checking out {name} in {repo}") };
+        self.op_in(&label, vec![(repo.to_owned(), vec!["checkout".into(), name.into()])]);
     }
-    pub fn new_branch(&mut self, name: &str) {
-        self.op(&format!("Creating {name}"), vec![vec!["checkout".into(), "-b".into(), name.into()]]);
+    pub fn new_branch(&mut self, repo: &str, name: &str) {
+        self.op_in(&format!("Creating {name}"), vec![(repo.to_owned(), vec!["checkout".into(), "-b".into(), name.into()])]);
+    }
+
+    /// Current branch of a repository ("" = root).
+    pub fn repo_branch(&self, repo: &str) -> String {
+        if repo.is_empty() {
+            return self.status.branch.clone();
+        }
+        self.status.repos.iter().find(|r| r.dir == repo).map(|r| r.branch.clone()).unwrap_or_default()
+    }
+
+    /// Contents of a branch drop-down for `repo` ("" = root): filter box, new branch,
+    /// local branches, remote branches. Returns true when "New Branch…" was picked.
+    pub fn branch_menu(&mut self, ui: &mut Ui, pal: &Palette, repo: &str) -> bool {
+        let cur = self.repo_branch(repo);
+        let (local, remote) = self.branches.get(repo).cloned().unwrap_or_default();
+        let mut new_branch = false;
+        ui.set_min_width(220.0);
+        // a menu that was not shown last frame has just been opened: start with an empty filter
+        let frame = ui.ctx().cumulative_frame_nr();
+        let just_opened = self.branch_menu_frame + 1 < frame;
+        self.branch_menu_frame = frame;
+        if just_opened {
+            self.branch_filter.clear();
+        }
+        if local.len() + remote.len() > 12 {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.branch_filter).hint_text("Filter branches…").desired_width(f32::INFINITY));
+            if just_opened {
+                r.request_focus();
+            }
+        }
+        if ui.button("+ New Branch…").clicked() {
+            new_branch = true;
+            ui.close();
+        }
+        let f = self.branch_filter.trim().to_lowercase();
+        let keep = |b: &String| f.is_empty() || b.to_lowercase().contains(&f);
+        let local: Vec<String> = local.into_iter().filter(keep).collect();
+        // remote branches that already exist locally are reached through the local entry
+        let remote: Vec<String> = remote
+            .into_iter()
+            .filter(|r| keep(r) && !r.split_once('/').is_some_and(|(_, b)| local.iter().any(|l| l == b) || b == cur))
+            .collect();
+        let mut picked = None;
+        egui::ScrollArea::vertical().max_height(400.0).auto_shrink([false, true]).show(ui, |ui| {
+            if !local.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("Local").small().color(pal.text_weak));
+                for lb in &local {
+                    let is_cur = *lb == cur;
+                    if ui.selectable_label(is_cur, lb).clicked() && !is_cur {
+                        picked = Some((lb.clone(), false));
+                    }
+                }
+            }
+            if !remote.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("Remote").small().color(pal.text_weak));
+                for rb in &remote {
+                    if ui.selectable_label(false, rb).clicked() {
+                        picked = Some((rb.clone(), true));
+                    }
+                }
+            }
+            if local.is_empty() && remote.is_empty() {
+                ui.label(RichText::new("No matching branches").small().color(pal.text_weak));
+            }
+        });
+        if let Some((b, is_remote)) = picked {
+            self.checkout(repo, &b, is_remote);
+            ui.close();
+        }
+        new_branch
     }
 
     /// Repositories that have changes, in display order (root first).
@@ -828,10 +920,7 @@ impl GitState {
                     }
                 }
                 GitMsg::Log(l) => self.log = l,
-                GitMsg::Branches(l, r) => {
-                    self.local_branches = l;
-                    self.remote_branches = r;
-                }
+                GitMsg::Branches(m) => self.branches = m,
                 GitMsg::Op { label, result } => {
                     self.busy.retain(|b| b != &label);
                     match result {
@@ -940,15 +1029,29 @@ impl GitState {
                         }
                     });
                 });
-                // the branch gets its own line under the buttons: long names no longer
-                // run into the toolbar icons
-                if !self.status.branch.is_empty() {
+                // each repository's branch on its own line under the buttons (long names no
+                // longer run into the toolbar icons); click it to switch or create a branch
+                let repos: Vec<(String, String)> = self.status.repos.iter().map(|r| (r.dir.clone(), r.branch.clone())).collect();
+                let multi = repos.len() > 1;
+                for (dir, branch) in repos {
+                    if branch.is_empty() {
+                        continue;
+                    }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
-                        let text = format!("⎇ {}", self.status.branch);
-                        ui.add(egui::Label::new(RichText::new(&text).small().color(pal.text_weak)).truncate())
-                            .on_hover_text(text);
+                        if multi {
+                            ui.label(RichText::new(self.repo_title(&dir)).small().strong());
+                        }
+                        let text = format!("⎇ {branch} ▾");
+                        let r = egui::containers::menu::MenuButton::from_button(
+                            egui::Button::new(RichText::new(&text).small().color(pal.text_weak)).frame(false).truncate(),
+                        )
+                        .ui(ui, |ui| self.branch_menu(ui, pal, &dir));
+                        r.0.on_hover_text(format!("{branch} — click to switch branch"));
+                        if r.1.is_some_and(|i| i.inner) {
+                            actions.push(GitUiAction::NewBranch(dir.clone()));
+                        }
                     });
                 }
             });
